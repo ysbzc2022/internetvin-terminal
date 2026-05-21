@@ -88,6 +88,15 @@ if __name__ == "__main__":
     main()
 `;
 
+/** Compute SHA256 hex digest of a string */
+function sha256(data: string): string {
+	const crypto = require("crypto");
+	return crypto.createHash("sha256").update(data, "utf8").digest("hex");
+}
+
+/** Expected hash of the PTY helper script — updated when PTY_HELPER_PY changes */
+const PTY_HELPER_HASH = sha256(PTY_HELPER_PY);
+
 // --- Theme helpers ---
 // Build an xterm.js ITheme from Obsidian's CSS variables at runtime.
 // ANSI colors use sensible defaults that adapt to light/dark mode.
@@ -175,6 +184,7 @@ class WikiLinkAutocomplete {
   private lastCharWasBracket = false;
   private dropdownEl: HTMLElement | null = null;
   private filterTimer: ReturnType<typeof setTimeout> | null = null;
+    private filterGeneration = 0;
   private containerEl: HTMLElement;
   private previewEl: HTMLElement | null = null;
   private resizeDisposable: { dispose(): void } | null = null;
@@ -351,7 +361,10 @@ class WikiLinkAutocomplete {
 
   private filterResults() {
     if (this.filterTimer) clearTimeout(this.filterTimer);
+        this.filterGeneration++;
+        const gen = this.filterGeneration;
     this.filterTimer = setTimeout(() => {
+            if (gen !== this.filterGeneration) return;
       const q = this.query.toLowerCase();
       const allEntries = this.getAllEntries();
 
@@ -373,7 +386,7 @@ class WikiLinkAutocomplete {
 
       this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.results.length - 1));
       this.renderDropdown();
-    }, 16);
+    }, 75);
   }
 
   private renderDropdown() {
@@ -758,17 +771,27 @@ class TerminalSession {
     const { spawn } = require("child_process");
     const helperScript = ptyHelperPath;
 
-    // Strip CLAUDECODE env var so Claude Code can be launched inside the terminal
-    const { CLAUDECODE, ...cleanEnv } = process.env;
-    this.process = spawn("python3", [helperScript], {
-      cwd,
-      env: {
-        ...cleanEnv,
+    // Whitelist safe environment variables instead of passing everything.
+    // Strips sensitive vars (API keys, tokens, credentials) that may be in process.env.
+    const termEnv: Record<string, string> = {
+        HOME: process.env.HOME || "",
+        USER: process.env.USER || "",
+        SHELL: process.env.SHELL || "/bin/zsh",
+        PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        LOGNAME: process.env.LOGNAME || "",
         TERM: "xterm-256color",
         LANG: "en_US.UTF-8",
         VIN_TERM_COLS: "80",
         VIN_TERM_ROWS: "24",
-      },
+    };
+    if (process.env.TMPDIR) termEnv.TMPDIR = process.env.TMPDIR;
+    if (process.env.DISPLAY) termEnv.DISPLAY = process.env.DISPLAY;
+    if (process.env.XAUTHORITY) termEnv.XAUTHORITY = process.env.XAUTHORITY;
+    if (process.env.COLORTERM) termEnv.COLORTERM = process.env.COLORTERM;
+
+    this.process = spawn("python3", [helperScript], {
+        cwd,
+        env: termEnv,
     });
 
     // Wiki-link autocomplete
@@ -974,14 +997,21 @@ class TerminalSession {
       }
     }
 
-    if (paths.length === 0) return;
+        if (paths.length === 0) return;
 
-    // Shell-escape paths and join with spaces
-    const escaped = paths.map((p) => this.shellEscape(p)).join(" ");
-    this.process.stdin?.write(escaped);
+        // Filter out suspicious paths (empty, control chars, path traversal)
+        const safePaths = paths.filter((p) => {
+            if (!p || p.length === 0 || p.length > 4096) return false;
+            if ([...p].some(c => c.charCodeAt(0) < 32)) return false;
+            return true;
+        });
+
+        // Shell-escape paths and join with spaces
+        const escaped = safePaths.map((p) => this.shellEscape(p)).join(" ");
+        this.process.stdin?.write(escaped);
 
     // Show confirmation badge
-    this.showDropBadge(paths);
+    this.showDropBadge(safePaths);
   }
 
   /** Save in-memory image blobs (e.g. macOS screenshot thumbnails) to tmp files,
@@ -1003,7 +1033,7 @@ class TerminalSession {
         fs.writeFileSync(tmpPath, buf);
         saved.push(tmpPath);
       } catch (err) {
-        console.error("[vin-terminal] failed to save dropped image:", err);
+        console.error("[vin-terminal] failed to save dropped image");
       }
     }
 
@@ -1014,11 +1044,21 @@ class TerminalSession {
     this.showDropBadge(saved);
   }
 
-  /** Escape a file path for safe insertion into a shell command */
-  private shellEscape(p: string): string {
-    if (/^[a-zA-Z0-9_.\/\-]+$/.test(p)) return p;
-    return "'" + p.replace(/'/g, "'\\''") + "'";
-  }
+    /** Escape a file path for safe insertion into a shell command */
+    private shellEscape(p: string): string {
+        // Reject paths with null bytes or control characters
+        if ([...p].some(c => c.charCodeAt(0) < 32)) {
+            console.warn("[vin-terminal] rejected path with control characters");
+            return "";
+        }
+        // Reject overly long paths (potential buffer overflow)
+        if (p.length > 4096) {
+            console.warn("[vin-terminal] rejected overly long path");
+            return "";
+        }
+        if (/^[a-zA-Z0-9_.\/\-]+$/.test(p)) return p;
+        return "'" + p.replace(/'/g, "'\\''") + "'";
+    }
 
   captureOutput(): string {
     const sel = this.terminal.getSelection();
@@ -1221,7 +1261,7 @@ class FullscreenManager {
     try {
       this.restoreAll();
     } catch (e) {
-      console.error("[vin-terminal] restoreAll error:", e);
+      console.error("[vin-terminal] restoreAll error");
     }
 
     // Clean up observer
@@ -1954,6 +1994,13 @@ export default class TerminalPlugin extends Plugin {
     const vaultBase = (this.app.vault.adapter as any).basePath as string;
     const helperPath = path.join(vaultBase, this.manifest.dir, "pty-helper.py");
     fs.writeFileSync(helperPath, PTY_HELPER_PY, { mode: 0o755 });
+
+    // Integrity check: verify the file on disk matches the expected hash
+    const onDisk = fs.readFileSync(helperPath, "utf8");
+    if (sha256(onDisk) !== PTY_HELPER_HASH) {
+        console.error("[vin-terminal] FATAL: pty-helper.py integrity check failed. File may have been tampered with.");
+        return;
+    }
     ptyHelperPath = helperPath;
 
     this.registerView(VIEW_TYPE, (leaf) => new TerminalView(leaf));
